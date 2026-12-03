@@ -55,6 +55,197 @@ FOREIGN_HINTS = (
     "เมียนมา", "ฟิลิปปินส์", "อินโดนีเซีย", "จีน", "ต่างประเทศ",
 )
 
+# คำที่บ่งชี้ว่าพาดหัวข่าวพูดถึงราคาน้ำมันเชื้อเพลิงในประเทศ
+FUEL_WORDS = (
+    "ราคาน้ำมัน", "ดีเซล", "แก๊สโซฮอล์", "เบนซิน", "E20", "E85", "B7", "B20",
+)
+
+# คำที่บ่งชี้ว่าเป็นข่าวประกาศ/แจ้งราคา (ไม่ใช่บทวิเคราะห์ตลาดทั่วไป)
+ANNOUNCE_WORDS = (
+    "ประกาศ", "แจ้งราคา", "แจ้งปรับ", "ปรับขึ้น", "ปรับลง", "ขึ้นราคา",
+    "ลดราคา", "ส่อง", "อัปเดต",
+)
+
+
+def tomorrow_tag(day):
+    return f"{day.day} {THAI_MONTHS_SHORT[day.month - 1]}"
+
+
+def detect_media_announcements(news, now, tomorrow):
+    """ข่าวจากสื่อวันนี้ที่ระบุถึงราคาน้ำมันของพรุ่งนี้ (ยังไม่ใช่ข้อมูลทางการ)"""
+    tag = tomorrow_tag(tomorrow)
+    found = []
+    for item in news:
+        title = item["title"]
+        if item.get("foreign") or not any(word in title for word in FUEL_WORDS):
+            continue
+        if "พรุ่งนี้" not in title and tag not in title:
+            continue
+        published = item["published"]
+        if published.date() != now.date():
+            continue
+        if (now - published).total_seconds() > 16 * 3600:
+            continue
+        if not any(word in title for word in ANNOUNCE_WORDS):
+            continue
+        found.append(item)
+    return found
+
+
+def announcement_status(now, tomorrow_events, media):
+    """สถานะการแจ้งล่วงหน้าของพรุ่งนี้ (ใช้แสดงบนหน้าเว็บ)"""
+    if tomorrow_events:
+        ups = any(event["delta"] > 0 for event in tomorrow_events)
+        downs = any(event["delta"] < 0 for event in tomorrow_events)
+        theme = "flat" if (ups and downs) else ("up" if ups else "down")
+        return {
+            "key": "official",
+            "theme": theme,
+            "text": "ประกาศล่วงหน้าอย่างเป็นทางการแล้ว — ราคาพรุ่งนี้ยืนยันจากระบบ ปตท.OR",
+        }
+    if media:
+        sources = sorted({item["source"] or "สำนักข่าว" for item in media})
+        latest = max(item["published"] for item in media)
+        shown = " · ".join(sources[:3])
+        return {
+            "key": "media",
+            "theme": "warn",
+            "text": (
+                f"สื่อรายงานแล้ว {len(media)} ข่าว (ล่าสุด {latest:%H:%M} น.: {shown}) "
+                "— ยังต้องรอระบบ ปตท.OR ยืนยัน"
+            ),
+        }
+    if now.hour < 16:
+        window = now.replace(hour=16, minute=0, second=0, microsecond=0)
+        minutes = max(0, int((window - now).total_seconds() // 60))
+        hours, mins = divmod(minutes, 60)
+        text = (
+            f"ยังไม่ถึงรอบประกาศของพรุ่งนี้ — อีก {hours} ชม. {mins} น. "
+            "(ปกติ 16:00–18:00 น.)"
+        )
+    elif now.hour < 19:
+        text = "กำลังอยู่ในช่วงประกาศของพรุ่งนี้ (ปกติ 16:00–18:00 น.) — ระบบกำลังเฝ้าดู"
+    else:
+        text = "เลยรอบประกาศของวันนี้แล้ว — หากไม่มีประกาศเพิ่ม ราคาพรุ่งนี้จะทรงตัว"
+    return {"key": "waiting", "theme": "flat", "text": text}
+
+
+def outlook_signal(day, market_score, momentum_score, weekday_stats):
+    """แนวโน้มเชิงสัญญาณของหนึ่งวัน (ไม่ใช่คำพยากรณ์)"""
+    stats = weekday_stats.get(day.weekday()) or {"up": 0, "down": 0}
+    up, down = stats["up"], stats["down"]
+    total = up + down
+    weekday_score = (up / total - 0.5) * 2.2 if total >= 6 else 0.0
+    score = market_score + momentum_score + weekday_score
+    if score >= 1.9:
+        theme, title = "up", "มีโอกาสปรับขึ้น"
+    elif score >= 0.7:
+        theme, title = "up", "เอียงขึ้นเล็กน้อย"
+    elif score <= -1.9:
+        theme, title = "down", "มีโอกาสปรับลง"
+    elif score <= -0.7:
+        theme, title = "down", "เอียงลงเล็กน้อย"
+    else:
+        theme, title = "flat", "ทรงตัว · รอสัญญาณ"
+    return theme, title
+
+
+def build_outlook(
+    now,
+    tomorrow,
+    tomorrow_events,
+    events,
+    reference,
+    weekday_stats,
+    pressure_class,
+    pressure_label,
+    media,
+):
+    """สรุป 3 วันข้างหน้า: ประกาศจริง/ข่าวจากสื่อ/และแนวโน้มเชิงสัญญาณ"""
+    recent = [event for event in events if event["product"] == reference][-6:]
+    ups = sum(1 for event in recent if event["delta"] > 0)
+    downs = sum(1 for event in recent if event["delta"] < 0)
+    # โมเมนตัมเก่าลดน้ำหนักลงตามจำนวนวันนับจากครั้งล่าสุดที่ราคาเปลี่ยน
+    age_days = max(0, (now - recent[-1]["at"]).days) if recent else 99
+    recency = max(0.35, 1.0 - age_days / 30)
+    momentum = (ups - downs) / max(1, len(recent)) * 1.3 * recency
+    market = {"up": 1.7, "down": -1.7}.get(pressure_class, 0.0)
+
+    days = []
+    for offset in range(3):
+        day = tomorrow + timedelta(days=offset)
+        weight = (1.0, 0.8, 0.6)[offset]
+        theme, title = outlook_signal(
+            day, market * weight, momentum * weight, weekday_stats
+        )
+        stats = weekday_stats.get(day.weekday()) or {"up": 0, "down": 0}
+        reasons = []
+        if pressure_class != "flat":
+            reasons.append(f"ตลาดโลก{pressure_label}")
+        if recent:
+            reasons.append(f"{len(recent)} ครั้งล่าสุด ขึ้น {ups} / ลง {downs}")
+        if stats["up"] + stats["down"] >= 6:
+            reasons.append(
+                f"สถิติวัน{THAI_DAYS[day.weekday()]} ขึ้น {stats['up']} / ลง {stats['down']}"
+            )
+        item = {
+            "date": day,
+            "date_label": thai_date(day, short=True),
+            "weekday": THAI_DAYS[day.weekday()],
+            "relative": "พรุ่งนี้" if offset == 0 else "",
+            "when": (
+                f"ประกาศ {thai_date(day - timedelta(days=1), short=True)} 16:00–18:00 น. · "
+                f"มีผล {thai_date(day, short=True)} 05:00 น."
+            ),
+            "theme": theme,
+            "title": title,
+            "reasons": " · ".join(reasons),
+            "official": False,
+            "media": False,
+        }
+
+        if offset == 0 and tomorrow_events:
+            ups_list = [event for event in tomorrow_events if event["delta"] > 0]
+            downs_list = [event for event in tomorrow_events if event["delta"] < 0]
+            if ups_list and downs_list:
+                item["theme"] = "flat"
+                item["title"] = "ปรับขึ้นและลงในวันเดียวกัน"
+            elif ups_list:
+                item["theme"] = "up"
+                item["title"] = f"ประกาศขึ้น {len(ups_list)} รายการ"
+            else:
+                item["theme"] = "down"
+                item["title"] = f"ประกาศลง {len(downs_list)} รายการ"
+            top = sorted(tomorrow_events, key=lambda event: -abs(event["delta"]))[:3]
+            item["reasons"] = " · ".join(
+                f"{event['product']} {event['delta']:+.2f}" for event in top
+            )
+            item["official"] = True
+            item["when"] = "ประกาศแล้ว · มีผลพรุ่งนี้ 05:00 น."
+        elif offset == 0 and media:
+            item["media"] = True
+            sources = sorted({news_item["source"] or "สำนักข่าว" for news_item in media})
+            item["reasons"] = (
+                f"สื่อรายงานแล้ว {len(media)} ข่าว ({' · '.join(sources[:2])})"
+                + (f" · {item['reasons']}" if item["reasons"] else "")
+            )
+            item["when"] = "สื่อรายงานแล้ว · มีผลพรุ่งนี้ 05:00 น. (รอระบบ OR ยืนยัน)"
+        elif offset == 0:
+            if now.hour < 16:
+                item["when"] = "รอประกาศวันนี้ 16:00–18:00 น. · มีผลพรุ่งนี้ 05:00 น."
+            elif now.hour < 19:
+                item["when"] = "กำลังอยู่ในช่วงประกาศ · มีผลพรุ่งนี้ 05:00 น."
+            else:
+                item["when"] = "เลยรอบประกาศวันนี้แล้ว · หากไม่มีประกาศ ราคาพรุ่งนี้ทรงตัว"
+        days.append(item)
+
+    status = announcement_status(now, tomorrow_events, media)
+    return {
+        "status": status,
+        "days": days,
+        "pressure_label": pressure_label,
+    }
+
 
 def load_config():
     config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
@@ -276,12 +467,25 @@ def build_context(conn, config):
         if "ราคาน้ำมัน" in item["title"]
         and any(keyword in item["title"] for keyword in relevant_keywords)
     ]
+    news_all = news
     news = relevant or news
     news.sort(key=lambda x: (x["score"], x["published"]), reverse=True)
     news = news[:5]
 
+    media = detect_media_announcements(news_all, now, tomorrow)
     advice = compute_advice(
-        tomorrow_events, news, now, pressure_class, pressure_label, brent, tomorrow
+        tomorrow_events, news, now, pressure_class, pressure_label, brent, tomorrow, media
+    )
+    outlook = build_outlook(
+        now,
+        tomorrow,
+        tomorrow_events,
+        events,
+        reference,
+        weekday_stats,
+        pressure_class,
+        pressure_label,
+        media,
     )
 
     # ข้อมูลสำหรับกราฟเลือกดูรายประเภท (ส่งให้ JS วาดกราฟ)
@@ -314,20 +518,22 @@ def build_context(conn, config):
         "pressure_label": pressure_label,
         "news": news,
         "advice": advice,
+        "outlook": outlook,
         "series": series,
     }
 
 
 def compute_advice(
-    tomorrow_events, news, now, pressure_class, pressure_label, brent, tomorrow
+    tomorrow_events, news, now, pressure_class, pressure_label, brent, tomorrow, media=None
 ):
     """
     คำนวณคำแนะนำด่วนเพื่อป้องกันการเติมน้ำมันแพง:
       1) ทางการ ปตท.OR ยืนยันราคาพรุ่งนี้แล้ว (ปรับขึ้น -> รีบเติมคืนนี้ / ปรับลง -> รอเติมพรุ่งนี้)
       2) สัญญาณข่าวประกาศล่วงหน้า (หากยังไม่มีในระบบทางการ)
-      3) ช่วงเวลาเฝ้าระวัง 16:00-18:30 น.
-      4) แรงกดดันตลาดโลก (Brent/USDTHB)
-      5) สถานะปกติ
+      3) สื่อรายงานว่ามีการประกาศแล้ว แต่ยังไม่ระบุทิศทาง
+      4) ช่วงเวลาเฝ้าระวัง 16:00-18:30 น.
+      5) แรงกดดันตลาดโลก (Brent/USDTHB)
+      6) สถานะปกติ
     """
     if tomorrow_events:
         ups = [e for e in tomorrow_events if e["delta"] > 0]
@@ -413,6 +619,21 @@ def compute_advice(
             "detail": f"ตามรายงาน: \"{t}\" ({item.get('source') or 'สำนักข่าว'}) — รอระบบทางการ ปตท.OR ยืนยัน",
         }
 
+    # สื่อรายงานว่ามีการประกาศราคาพรุ่งนี้แล้ว แต่พาดหัวยังไม่บอกขึ้น/ลง
+    if media:
+        sources = sorted({item["source"] or "สำนักข่าว" for item in media})
+        latest = max(item["published"] for item in media)
+        return {
+            "theme": "warn",
+            "badge": "📰 สื่อรายงานประกาศราคาพรุ่งนี้แล้ว",
+            "title": "มีข่าวแจ้งราคาน้ำมันพรุ่งนี้ แต่ยังไม่ระบุทิศทางชัดเจน",
+            "action": "เปิดลิงก์ข่าวด้านล่างหรือรอระบบ ปตท.OR ยืนยันก่อนตัดสินใจ — ระหว่างนี้ดูแนวโน้มเชิงสัญญาณในหน้าเว็บได้",
+            "detail": (
+                f"พบ {len(media)} ข่าว ({' · '.join(sources[:3])}) "
+                f"ล่าสุด {latest:%H:%M} น. · ราคาจริงในระบบ OR จะขึ้นตอน 05:00 น."
+            ),
+        }
+
     # ช่วงเวลาจับตาประกาศรอบเย็น (16:00 - 18:30 น.)
     if 16 <= now.hour <= 18:
         return {
@@ -473,6 +694,22 @@ def render_markdown(ctx):
         add(f"- **รายละเอียด:** {advice['detail']}")
         add("")
 
+    outlook = ctx.get("outlook")
+    if outlook:
+        add("## แนวโน้มล่วงหน้า 3 วัน")
+        add(f"*{outlook['status']['text']}*")
+        add("")
+        for day in outlook["days"]:
+            label = (
+                f"พรุ่งนี้ {day['date_label']}"
+                if day["relative"]
+                else f"{day['weekday']} {day['date_label']}"
+            )
+            reasons = f" — {day['reasons']}" if day["reasons"] else ""
+            add(f"- **{label}: {day['title']}**{reasons}")
+            add(f"  - {day['when']}")
+        add("")
+
     add("## ราคาปัจจุบัน")
     add("")
     add("| ผลิตภัณฑ์ | ราคา (บาท/ลิตร) | เปลี่ยนครั้งล่าสุด | มีผลเมื่อ |")
@@ -504,6 +741,10 @@ def render_markdown(ctx):
             "ยังไม่มีการประกาศราคาของพรุ่งนี้ในระบบ ปตท.OR "
             "(ปกติประกาศช่วง 16:00–18:00 น. มีผล 05:00 น. ของวันถัดไป)"
         )
+        outlook_status = (ctx.get("outlook") or {}).get("status") or {}
+        if outlook_status.get("key") == "media":
+            add("")
+            add(f"**{outlook_status['text']}**")
     add("")
 
     if ctx["news"]:
@@ -622,6 +863,10 @@ def send_telegram(ctx, config, local):
     if advice:
         lines.append(f"<b>{html.escape(advice['badge'])}</b>")
         lines.append(f"💡 {html.escape(advice['action'])}")
+        lines.append("")
+    outlook = ctx.get("outlook")
+    if outlook and outlook["status"]["key"] in ("official", "media"):
+        lines.append(f"📰 {html.escape(outlook['status']['text'])}")
         lines.append("")
     for card in ctx["cards"][:6]:
         delta = card["delta"]

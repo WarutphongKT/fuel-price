@@ -240,6 +240,32 @@ h1 .place{color:var(--muted);font-weight:500}
 }
 .chart-range-note{display:flex;flex-wrap:wrap;gap:2px 14px;margin:8px 0 0;font-size:12px;color:var(--muted)}
 .chart-range-note b{color:var(--ink);font-weight:600}
+
+.outlook-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:2px}
+.outlook-grid > *{min-width:0}
+@media (max-width:760px){.outlook-grid{grid-template-columns:1fr}}
+.outlook-status{margin:0 0 10px;font-size:12.5px;font-weight:500;line-height:1.6;color:var(--ink)}
+.day{border:1px solid var(--line);border-radius:var(--r-chip);padding:12px 14px;background:var(--surface)}
+.day-up{border-color:var(--up);background:var(--up-bg)}
+.day-down{border-color:var(--down);background:var(--down-bg)}
+.day-warn{border-color:var(--warn-line);background:var(--warn-bg)}
+.day-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+.day-date{margin:0;font-size:12px;font-weight:600;color:var(--muted)}
+.day-badge{
+  display:inline-block;padding:1px 8px;border-radius:999px;font-size:10.5px;font-weight:700;
+  background:var(--flat-bg);color:var(--flat);white-space:nowrap;
+}
+.day-up .day-badge{background:var(--up);color:#fff}
+.day-down .day-badge{background:var(--down);color:#fff}
+.day-flat .day-badge{background:var(--flat);color:#fff}
+.day-media .day-badge{background:var(--warn-ink);color:#fff}
+.day-title{margin:7px 0 0;font-size:1rem;font-weight:700;line-height:1.35}
+.day-up .day-title{color:var(--up)}
+.day-down .day-title{color:var(--down)}
+.day-warn .day-title{color:var(--warn-ink)}
+.day-reasons{margin:5px 0 0;font-size:12px;color:var(--muted);line-height:1.55}
+.day-when{margin:9px 0 0;padding-top:7px;border-top:1px solid var(--line);font-size:11px;color:var(--muted);line-height:1.5}
+.day-warn .day-when{border-top-color:var(--warn-line)}
 .js-only{display:none}
 .js .js-only{display:block}
 
@@ -273,6 +299,7 @@ table.prices tr:last-child td,table.recent tr:last-child td{border-bottom:none}
 }
 
 .duo{display:grid;grid-template-columns:1.12fr .88fr;gap:18px}
+.duo > *{min-width:0}
 @media (max-width:820px){.duo{grid-template-columns:1fr}}
 .duo .panel{margin-bottom:18px}
 
@@ -442,6 +469,10 @@ def render_hero(ctx):
     else:
         status = "ยังไม่ประกาศ"
         note = "ปตท.OR ประกาศช่วง 16:00–18:00 น. มีผล 05:00 น. ของวันถัดไป"
+        outlook_status = (ctx.get("outlook") or {}).get("status") or {}
+        if outlook_status.get("key") == "media":
+            status = "สื่อรายงานแล้ว"
+            note = "มีข่าวแจ้งราคาพรุ่งนี้ แต่ยังไม่ระบุทิศทาง · รอ ปตท.OR ยืนยันตอน 05:00 น."
         if ctx["today_events"]:
             today_items = " · ".join(
                 f"{e['product']} {fmt_delta(e['delta'])}"
@@ -552,6 +583,54 @@ def render_chart(ctx):
     <div id="chart-tip" class="chart-tip" hidden></div>
   </div>
   <p class="chart-range-note" id="chart-range-note"></p>
+</section>
+"""
+
+
+def render_outlook(ctx):
+    """3-day outlook: official announcement, media reports and signal-based lean"""
+    outlook = ctx.get("outlook")
+    if not outlook:
+        return ""
+    cards = []
+    for day in outlook["days"]:
+        prefix = "พรุ่งนี้ · " if day["relative"] else f"{day['weekday']} · "
+        if day["official"]:
+            badge = "ประกาศแล้ว"
+        elif day["media"]:
+            badge = "สื่อแจ้งแล้ว"
+        else:
+            badge = "แนวโน้ม"
+        if day["media"]:
+            cls = "day-" + day["theme"] + " day-media"
+        else:
+            cls = "day-" + day["theme"]
+        reasons = (
+            f'<p class="day-reasons">{html.escape(day["reasons"])}</p>'
+            if day["reasons"]
+            else ""
+        )
+        cards.append(
+            f"""
+<article class="day {cls}">
+  <div class="day-head">
+    <p class="day-date">{html.escape(prefix)}{html.escape(day['date_label'])}</p>
+    <span class="day-badge">{badge}</span>
+  </div>
+  <h3 class="day-title">{html.escape(day['title'])}</h3>
+  {reasons}
+  <p class="day-when">{html.escape(day['when'])}</p>
+</article>"""
+        )
+    return f"""
+<section class="panel outlook-panel" aria-labelledby="outlook-title">
+  <div class="panel-head">
+    <h2 id="outlook-title">แนวโน้มล่วงหน้า 3 วัน</h2>
+    <p class="hint">อิงประกาศ/ข่าว + ตลาดโลก + สถิติ · ไม่ใช่คำพยากรณ์</p>
+  </div>
+  <p class="outlook-status">{html.escape(outlook['status']['text'])}</p>
+  <div class="outlook-grid">{''.join(cards)}</div>
+  <p class="hint" style="margin-top:10px">ปตท.OR ไม่ได้ประกาศล่วงหน้าหลายวัน — ปกติประกาศช่วง 16:00–18:00 น. ของวันก่อนหน้า มีผล 05:00 น. ถัดไป · จำนวนเงินที่แน่นอนจะแสดงเมื่อระบบ OR อัปเดต หรือในลิงก์ข่าว · แนวโน้มคือการอ่านสัญญาณ ไม่ใช่การรับประกันราคา</p>
 </section>
 """
 
@@ -1138,6 +1217,7 @@ def render_html(ctx):
     {render_picker(ctx)}
     {render_hero(ctx)}
     {render_chart(ctx)}
+    {render_outlook(ctx)}
     {render_prices(ctx)}
     <div class="duo">
       {render_calendar(ctx)}
